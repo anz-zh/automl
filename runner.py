@@ -1,0 +1,219 @@
+# runner.py
+import argparse
+import json
+import io
+import logging
+from contextlib import redirect_stdout
+import pandas as pd
+from pathlib import Path
+import zipfile
+import sys, os
+import joblib
+import numpy as np
+
+logger = logging.getLogger(__name__)
+logging.basicConfig(level=logging.INFO, format="%(levelname)s - %(message)s")
+
+# Make project importable regardless of run context
+ROOT = Path(__file__).resolve().parent
+if str(ROOT.parent) not in sys.path:
+    sys.path.insert(0, str(ROOT.parent))
+
+# Project imports
+from main.preprocessing.datacleaning import clean_dataframe
+from main.preprocessing.preprocessor import process_features
+from main.model_training.orchestrator import Orchestrator
+from main.model_training.feature_importance import compute_feature_priorities
+from main.final_model_selection.final_model_sel import compute_model_scores
+
+
+def run_pipeline(file_path: str, problem_type: str, target_col: str = None, n_clusters: int = None):
+    print("\n===============================")
+    print("🚀 Starting AutoML Pipeline")
+    print("===============================\n")
+
+    dataset_path = Path(file_path)
+    if not dataset_path.exists():
+        raise FileNotFoundError(f"❌ Dataset not found: {file_path}")
+
+    dataset_name = dataset_path.stem
+    project_root = ROOT / "main"
+
+    # -------------------------------------------------------
+    # 1) LOAD DATASET
+    # -------------------------------------------------------
+    print(f"📂 Loading dataset: {dataset_path.name}")
+
+    if dataset_path.suffix.lower() == ".csv":
+        df = pd.read_csv(dataset_path)
+    elif dataset_path.suffix.lower() in [".xls", ".xlsx"]:
+        df = pd.read_excel(dataset_path)
+    elif dataset_path.suffix.lower() == ".zip":
+        with zipfile.ZipFile(dataset_path, 'r') as z:
+            file_list = z.namelist()
+            csv_files = [f for f in file_list if f.lower().endswith(".csv")]
+            xlsx_files = [f for f in file_list if f.lower().endswith((".xls", ".xlsx"))]
+
+            if csv_files:
+                df = pd.read_csv(z.open(csv_files[0]))
+            elif xlsx_files:
+                df = pd.read_excel(z.open(xlsx_files[0]))
+            else:
+                raise ValueError("❌ ZIP contains no CSV/XLSX file")
+    else:
+        raise ValueError("❌ Unsupported format. Use .csv, .xlsx, or .zip")
+
+    # -------------------------------------------------------
+    # 2) CLEAN & VALIDATE TARGET
+    # -------------------------------------------------------
+    print("🧹 Cleaning dataset...")
+    df = clean_dataframe(df)
+
+    if problem_type in ["regression", "classification"]:
+        if not target_col:
+            raise ValueError(f"❌ Target column must be provided for {problem_type}.")
+        if target_col not in df.columns:
+            raise ValueError(f"❌ Target column '{target_col}' not found in dataset.")
+    elif problem_type == "kmeans_clustering":
+        target_col = None
+        if n_clusters is None:
+            raise ValueError("❌ Number of clusters (k) must be provided for kmeans_clustering.")
+        if int(n_clusters) < 2:
+            raise ValueError("❌ Number of clusters (k) must be >= 2.")
+    else:
+        raise ValueError(f"❌ Unsupported problem type: {problem_type}")
+
+    # -------------------------------------------------------
+    # 3) PREPROCESS & SAVE PROCESSED DATA
+    # -------------------------------------------------------
+    processed_dir = project_root / "processed_data" / dataset_name
+    print("⚙️ Preprocessing features...")
+    process_features(
+        df,
+        target_col=target_col,
+        problem_type=problem_type,
+        save_dir=str(processed_dir),
+        apply_pca=False,
+        n_clusters=n_clusters,
+    )
+    print(f"✅ Processed data saved at: {processed_dir}")
+
+    meta_file = processed_dir / "metadata.json"
+    if meta_file.exists():
+        with open(meta_file, "r") as f:
+            meta = json.load(f)
+        problem_type = meta.get("problem_type", problem_type)
+    else:
+        meta = {}
+
+    # -------------------------------------------------------
+    # 4) TRAIN MODELS
+    # -------------------------------------------------------
+    print(f"🤖 Training {problem_type} models...")
+    results_dir = project_root / "model_results" / dataset_name
+    results_dir.mkdir(parents=True, exist_ok=True)
+
+    orchestrator = Orchestrator(
+        dataset_path=processed_dir,
+        model_scripts_path=project_root / "model_scripts",
+        output_path=results_dir
+    )
+
+    results = orchestrator.run()
+
+    # -------------------------------------------------------
+    # 5) BEST MODEL SELECTION
+    # -------------------------------------------------------
+    if problem_type in {"regression", "classification"}:
+        best_model, scores = compute_model_scores(results)
+        results["best_model"] = best_model
+        results["model_scores"] = scores
+    elif problem_type == "kmeans_clustering":
+        best_model = next(iter(results.keys()), None)
+        results["best_model"] = best_model
+        results["model_scores"] = None
+
+    # -------------------------------------------------------
+    # 6) FEATURE IMPORTANCE EXTRACTION
+    # -------------------------------------------------------
+    if meta_file.exists():
+        feature_names = meta.get("feature_names", [])
+
+        # Verify PCA was not applied (to ensure feature names match model features)
+        if meta.get("pca_applied", False):
+            logger.warning(
+                "PCA was applied during preprocessing. Feature importance may not be meaningful "
+                "for PCA-transformed features. Skipping feature importance extraction."
+            )
+        else:
+            model_path = results_dir / f"{best_model}.joblib"
+            x_val_path = processed_dir / "X_val.npy"
+            x_val_sparse_path = processed_dir / "X_val.npz"
+            y_val_path = processed_dir / "y_val.npy"
+
+            if problem_type in {"regression", "classification"} and model_path.exists() and y_val_path.exists():
+                # Load validation features (sparse or dense)
+                if x_val_sparse_path.exists():
+                    from scipy.sparse import load_npz
+                    X_val = load_npz(x_val_sparse_path)
+                elif x_val_path.exists():
+                    X_val = np.load(x_val_path)
+                else:
+                    logger.error(
+                        f"Validation feature matrix not found in '{processed_dir}'. "
+                        f"Expected 'X_val.npz' (sparse) or 'X_val.npy' (dense)."
+                    )
+                    X_val = None
+
+                if X_val is not None:
+                    y_val = np.load(y_val_path)
+                    pipe = joblib.load(model_path)
+                    priorities = compute_feature_priorities(
+                        pipe,
+                        X_val,
+                        y_val,
+                        feature_names,
+                        problem_type,
+                    )
+                    results["feature_importance"] = priorities
+            else:
+                logger.warning(
+                    "Model or validation data not found. Skipping feature importance extraction."
+                )
+
+    # Save summary JSON (after feature importance enrichment)
+    summary_path = results_dir / "training_summary.json"
+    with open(summary_path, "w") as f:
+        json.dump(results, f, indent=4)
+
+    print(f"📄 Summary saved: {summary_path}")
+    print("\n🎉 AutoML Pipeline completed.\n")
+
+    return results
+
+
+# =======================================================
+# CLI WRAPPER
+# =======================================================
+def main():
+    parser = argparse.ArgumentParser(description="Run AutoML pipeline.")
+    parser.add_argument("--file", required=True)
+    parser.add_argument("--problem", required=True, choices=["regression", "classification", "kmeans_clustering"])
+    parser.add_argument("--target", required=False)
+    parser.add_argument("--k", required=False, type=int)
+    parser.add_argument("--json", action="store_true")
+
+    args = parser.parse_args()
+
+    if args.json:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            result = run_pipeline(args.file, args.problem, args.target, args.k)
+        print(json.dumps(result))
+    else:
+        result = run_pipeline(args.file, args.problem, args.target, args.k)
+        print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    main()
